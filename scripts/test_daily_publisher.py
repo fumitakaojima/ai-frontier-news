@@ -77,6 +77,10 @@ def test_fact_first():
         assert evidence["E3"] not in generated and candidate["date"] not in generated
         reviewed = model.call_args_list[2].args[3]
         assert evidence["E3"] in reviewed and "citedEvidence" in reviewed
+        assert '{"accept":false,"issues":["review_failed"]}' in reviewed
+        assert "uncertain" in reviewed
+        assert "do not output analysis" in model.call_args_list[2].args[2]
+        assert "換算や推計" in draft_system
 
     def rejected(responses, calls, reason):
         with patch.object(pub, "text_ai", side_effect=responses) as model:
@@ -115,6 +119,11 @@ def test_fact_first():
              3, "Fact-check review rejected the draft")
     rejected([selection, raw, pub.ModelJSONError("Truncated model completion")], 3,
              "Truncated model completion")
+    for verdict in ({"accept": False, "issues": ["review_failed"]},
+                    {"accept": False, "issues": []},
+                    {"accept": "true", "issues": []},
+                    {"accept": True, "issues": ["review_failed"]}):
+        rejected([selection, raw, verdict], 3, "Fact-check review rejected the draft")
     with patch.object(pub, "text_ai") as model:
         try:
             pub.editorial_draft("a", "secret", candidate, {"E1": evidence["E1"]})
@@ -222,7 +231,51 @@ def test_safe_editorial_diagnostics():
     print("DIAGNOSTICS_TEST_OK: safe field lengths, usage counters, phase markers, unchanged rejection")
 
 
+def test_selection_and_numeric_diagnostics():
+    secret = "DO_NOT_LOG_PRIVATE_MODEL_OUTPUT"
+    evidence = {"E1": "First official sentence.", "E2": "Second official sentence.",
+                "E3": "First official sentence."}
+    cases = [
+        ({"evidenceIds": ["E1", "E2"], secret: secret}, "invalid_keys"),
+        ({"evidenceIds": secret}, "not_array"),
+        ({"evidenceIds": []}, "invalid_count"),
+        ({"evidenceIds": ["E1"] * 7}, "invalid_count"),
+        ({"evidenceIds": ["E1", {"private": secret}]}, "non_string_id"),
+        ({"evidenceIds": ["E1", "E1"]}, "duplicate_id"),
+        ({"evidenceIds": ["E1", secret]}, "unknown_id"),
+        ({"evidenceIds": ["E1", "E3"]}, "duplicate_source_text"),
+    ]
+    for response, reason in cases:
+        output = StringIO()
+        with redirect_stdout(output), patch.object(pub, "text_ai", return_value=response) as model:
+            try:
+                pub.select_source_facts("a", secret, evidence)
+            except ValueError as err:
+                assert str(err) == "Invalid fact selection"
+            else:
+                raise AssertionError("Invalid selection accepted")
+            assert model.call_count == 1
+        assert "SELECTION_DIAGNOSTIC: reason=" + reason in output.getvalue()
+        assert secret not in output.getvalue()
+    assert pub.selection_failure_reason({"evidenceIds": ["E1", "E2"]}, evidence) is None
+
+    output = StringIO()
+    draft = deepcopy(DRAFT)
+    draft["summary"] += "性能は987654%向上。" + secret
+    with redirect_stdout(output):
+        try:
+            pub.validate_draft(draft, evidence)
+        except ValueError as err:
+            assert str(err) == "Unsupported number or performance claim in draft"
+        else:
+            raise AssertionError("Unsupported numeric claim accepted")
+    assert "NUMERIC_DIAGNOSTIC: unsupported_distinct_count=1" in output.getvalue()
+    assert "987654" not in output.getvalue() and secret not in output.getvalue()
+    print("SELECTION_NUMERIC_TEST_OK: controlled rejection labels and numeric count only")
+
+
 def main():
+    test_selection_and_numeric_diagnostics()
     test_safe_editorial_diagnostics()
     test_fact_first()
     test_model_json_recovery()

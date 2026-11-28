@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline publisher integration tests. Never calls Cloudflare or live feeds."""
 import importlib.util
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -124,7 +126,81 @@ def test_model_json_recovery():
     print("JSON_STRICT_TEST_OK: strict parsing, truncation rejected")
 
 
+def test_safe_editorial_diagnostics():
+    secret = "PRIVATE_SENTINEL_DO_NOT_LOG"
+    evidence = {"E1": "First official source sentence.", "E2": "Second official source sentence."}
+    cases = [
+        ("title", secret[:5], "title", "too_short", "5", 12, 85),
+        ("summary", secret * 20, "summary", "too_long", str(len(secret * 20)), 65, 340),
+        ("whyItMatters", {"secret": secret}, "whyItMatters", "not_string", "unavailable", 30, 290),
+        ("technical", [secret, DRAFT["technical"][1]], "technicalExplanation", "too_short", str(len(secret)), 65, 550),
+        ("technical", [DRAFT["technical"][0], secret * 30], "technicalScope", "too_long", str(len(secret * 30)), 65, 550),
+    ]
+    for key, value, field, reason, actual, minimum, maximum in cases:
+        output = StringIO()
+        with redirect_stdout(output):
+            try:
+                pub.validate_draft(dict(deepcopy(DRAFT), **{key: value}), evidence)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Invalid draft passed")
+        expected = (f"EDITORIAL_DIAGNOSTIC: field={field} reason={reason} "
+                    f"actual_chars={actual} min_chars={minimum} max_chars={maximum}")
+        assert expected in output.getvalue(), output.getvalue()
+        assert secret not in output.getvalue()
+
+    output = StringIO()
+    with redirect_stdout(output):
+        pub.log_length_failure(secret, secret, 1, 2)
+        pub.log_completion_usage({"choices": [{"finish_reason": secret}],
+                                  "usage": {"prompt_tokens": secret, "completion_tokens": True,
+                                            "total_tokens": -1, secret: 10}})
+        pub.log_completion_usage({"choices": [{"finish_reason": "length"}],
+                                  "usage": {"prompt_tokens": 500, "completion_tokens": 1800,
+                                            "total_tokens": 2300}})
+        pub.log_completion_usage({"choices": {"malformed": secret}, "usage": None})
+    logged = output.getvalue()
+    assert secret not in logged
+    assert "finish=unavailable usage=unavailable" in logged
+    assert "finish=length prompt_tokens=500 completion_tokens=1800 total_tokens=2300" in logged
+    assert "completion_tokens=True" not in logged
+
+    candidate = {"source": "OpenAI"}
+    selection = {"evidenceIds": ["E1", "E2"]}
+    raw = deepcopy(DRAFT)
+    raw["technicalExplanation"], raw["technicalScope"] = raw.pop("technical")
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "text_ai", side_effect=[
+        selection, raw, {"accept": True, "issues": []}
+    ]) as model:
+        assert pub.editorial_draft("a", secret, candidate, evidence) == DRAFT
+        assert model.call_count == 3
+    markers = ["AI_PHASE: fact_selection", "FACT_SELECTION_OK:", "AI_PHASE: draft_generation",
+               "DRAFT_VALIDATION_OK", "AI_PHASE: fact_review", "FACT_REVIEW_OK"]
+    logged = output.getvalue()
+    assert all(marker in logged for marker in markers)
+    assert [logged.index(marker) for marker in markers] == sorted(logged.index(marker) for marker in markers)
+    assert secret not in logged
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "text_ai", side_effect=[
+        selection, dict(raw, visualPrompt=secret)
+    ]) as model:
+        try:
+            pub.editorial_draft("a", secret, candidate, evidence)
+        except ValueError as err:
+            assert str(err) == "No story-specific safe image prompt"
+        else:
+            raise AssertionError("Invalid visual prompt passed")
+        assert model.call_count == 2
+    assert "field=visualPrompt reason=too_short" in output.getvalue()
+    assert "FACT_REVIEW_OK" not in output.getvalue()
+    assert secret not in output.getvalue()
+    print("DIAGNOSTICS_TEST_OK: safe field lengths, usage counters, phase markers, unchanged rejection")
+
+
 def main():
+    test_safe_editorial_diagnostics()
     test_fact_first()
     test_model_json_recovery()
     original = Path(__file__).resolve().parents[1] / "src" / "data"

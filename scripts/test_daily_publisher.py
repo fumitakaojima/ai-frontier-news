@@ -61,7 +61,18 @@ def test_fact_first():
     with patch.object(pub, "text_ai", side_effect=[selection, raw, accepted]) as model:
         assert pub.editorial_draft("a", "secret", candidate, evidence) == DRAFT
         assert model.call_count == 3
+        selection_system = model.call_args_list[0].args[2]
+        selection_user = model.call_args_list[0].args[3]
+        assert "Prefer 4 to 6" in selection_system
+        assert "Use fewer if only fewer are relevant" in selection_system
+        assert "never pad with unrelated evidence" in selection_system
+        assert '{"evidenceIds":["E1","E2"]}' not in selection_user
+        draft_system = model.call_args_list[1].args[2]
+        assert "各65文字以上が必須" in draft_system
+        assert "新しい事実を追加しない" in draft_system
         generated = model.call_args_list[1].args[3]
+        assert generated.count("必須65〜") == 3
+        assert generated.count("目標100〜160文字") == 3
         assert evidence["E1"] in generated and evidence["E2"] in generated
         assert evidence["E3"] not in generated and candidate["date"] not in generated
         reviewed = model.call_args_list[2].args[3]
@@ -83,6 +94,18 @@ def test_fact_first():
     rejected([pub.ModelJSONError("Model did not return JSON")], 1, "Model did not return JSON")
     rejected([selection, pub.ModelJSONError("Model did not return JSON")], 2, "Model did not return JSON")
     rejected([selection, dict(raw, technicalScope="短い文")], 2, "Invalid technical paragraph")
+    # Reproduce the structural failure classes from run #24 without live API calls.
+    for length in (61, 59, 57, 64):
+        rejected([selection, dict(raw, technicalScope="文" * length)], 2, "Invalid technical paragraph")
+    for length in (60, 64):
+        rejected([selection, dict(raw, summary="文" * length)], 2, "Invalid editorial field: summary")
+    assert pub.validate_draft(dict(deepcopy(DRAFT), summary="文" * 65,
+                                  technical=[DRAFT["technical"][0], "文" * 65]), evidence)
+    rich_evidence = dict(evidence, E4="The feature is available to developers.",
+                         E5="Official documentation describes its supported workflows.")
+    with patch.object(pub, "text_ai", return_value={"evidenceIds": ["E1", "E2", "E4", "E5"]}) as model:
+        assert set(pub.select_source_facts("a", "secret", rich_evidence)) == {"E1", "E2", "E4", "E5"}
+        assert model.call_count == 1
     rejected([selection, dict(raw, evidenceIds=["E1", "E3"])], 2, "No traceable fact support")
     rejected([selection, dict(raw, evidenceIds=["E1", "E1"])], 2, "No traceable fact support")
     rejected([selection, dict(raw, summary=raw["summary"] + "性能は999%向上した。")],

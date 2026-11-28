@@ -46,43 +46,64 @@ def fake_fetch(url, hosts, *args, **kwargs):
 def fake_image(*args):
     return b"\xff\xd8\xff" + b"\x00" * 18000
 
-def test_editorial_repair():
+def test_fact_first():
     candidate = {"source": "OpenAI", "url": "https://openai.com/news/agent-update",
                  "title": "An AI agent model update", "date": "2026-11-12"}
-    evidence = {
-        "E1": "OpenAI released an AI model update for agent developers.",
-        "E2": "Developers should consult official documentation before relying on performance.",
-    }
-    broken = deepcopy(DRAFT)
-    broken["technical"] = ["短い文"]
-    good = deepcopy(DRAFT)
-    with patch.object(pub, "text_ai", side_effect=[broken, good, {"accept": True, "issues": []}]) as model:
-        assert pub.editorial_draft("a", "secret", candidate, evidence) == good
-        assert model.call_count == 3, "Exactly one bounded repair and one review"
-
-    with patch.object(pub, "text_ai", side_effect=[broken, broken]) as model:
-        try:
-            pub.editorial_draft("a", "secret", candidate, evidence)
-        except ValueError as e:
-            assert str(e) == "Two technical sections are required"
-        else:
-            raise AssertionError("Invalid repaired article must not pass")
-        assert model.call_count == 2, "Never make unlimited repair calls"
-
-    with patch.object(pub, "text_ai", side_effect=[broken, good, {"accept": False, "issues": ["Unsubstantiated"]}]) as model:
-        try:
-            pub.editorial_draft("a", "secret", candidate, evidence)
-        except ValueError as e:
-            assert str(e) == "Fact-check review rejected the draft"
-        else:
-            raise AssertionError("Repaired text still requires skeptical review")
+    evidence = {"E1": "OpenAI released an AI model update for agent developers.",
+                "E2": "Developers should consult official documentation before relying on performance.",
+                "E3": "Unrelated navigation or a different product has 999% performance."}
+    selection = {"evidenceIds": ["E1", "E2"]}
+    raw = deepcopy(DRAFT)
+    raw["technicalExplanation"], raw["technicalScope"] = raw.pop("technical")
+    accepted = {"accept": True, "issues": []}
+    with patch.object(pub, "text_ai", side_effect=[selection, raw, accepted]) as model:
+        assert pub.editorial_draft("a", "secret", candidate, evidence) == DRAFT
         assert model.call_count == 3
-    print("REPAIR_TEST_OK: bounded repair, strict revalidation, independent review")
+        generated = model.call_args_list[1].args[3]
+        assert evidence["E1"] in generated and evidence["E2"] in generated
+        assert evidence["E3"] not in generated and candidate["date"] not in generated
+        reviewed = model.call_args_list[2].args[3]
+        assert evidence["E3"] in reviewed and "citedEvidence" in reviewed
+
+    def rejected(responses, calls, reason):
+        with patch.object(pub, "text_ai", side_effect=responses) as model:
+            try:
+                pub.editorial_draft("a", "secret", candidate, evidence)
+            except ValueError as err:
+                assert str(err) == reason, str(err)
+            else:
+                raise AssertionError("Invalid article passed")
+            assert model.call_count == calls, model.call_count
+
+    for ids in ([], ["E1"], ["E1", "E1"], ["E1", "E9"], ["E1", {}]):
+        rejected([{"evidenceIds": ids}], 1, "Invalid fact selection")
+    rejected([{"evidenceIds": ["E1", "E2"], "facts": ["invented"]}], 1, "Invalid fact selection")
+    rejected([pub.ModelJSONError("Model did not return JSON")], 1, "Model did not return JSON")
+    rejected([selection, pub.ModelJSONError("Model did not return JSON")], 2, "Model did not return JSON")
+    rejected([selection, dict(raw, technicalScope="短い文")], 2, "Invalid technical paragraph")
+    rejected([selection, dict(raw, evidenceIds=["E1", "E3"])], 2, "No traceable fact support")
+    rejected([selection, dict(raw, evidenceIds=["E1", "E1"])], 2, "No traceable fact support")
+    rejected([selection, dict(raw, summary=raw["summary"] + "性能は999%向上した。")],
+             2, "Unsupported number or performance claim in draft")
+    rejected([selection, raw, {"accept": True}], 3, "Fact-check review rejected the draft")
+    rejected([selection, raw, {"accept": False, "issues": ["Unsubstantiated"]}],
+             3, "Fact-check review rejected the draft")
+    rejected([selection, raw, pub.ModelJSONError("Truncated model completion")], 3,
+             "Truncated model completion")
+    with patch.object(pub, "text_ai") as model:
+        try:
+            pub.editorial_draft("a", "secret", candidate, {"E1": evidence["E1"]})
+        except ValueError as err:
+            assert str(err) == "Insufficient first-party evidence"
+        else:
+            raise AssertionError("Insufficient evidence passed")
+        assert model.call_count == 0
+    print("FACT_FIRST_TEST_OK: exact evidence, three-call ceiling, strict review, fail-closed")
 
 
 def test_model_json_recovery():
     assert pub.parse_model_json('{"ok":true}') == {"ok": True}
-    assert pub.parse_model_json('```json\n{"ok":true}\n```') == {"ok": True}
+    assert pub.parse_model_json(chr(96)*3 + 'json\n{"ok":true}\n' + chr(96)*3) == {"ok": True}
     for invalid in ('{"ok":', 'prefix {"ok":true}', '{"ok":true} trailing',
                     '{"ok":true,"ok":false}', '{"ok":NaN}', '[]',
                     '{"ok":true} {"ok":false}'):
@@ -92,44 +113,6 @@ def test_model_json_recovery():
             pass
         else:
             raise AssertionError("Malformed JSON accepted")
-    candidate = {"source": "OpenAI", "url": "https://openai.com/news/agent-update",
-                 "title": "An AI agent model update", "date": "2026-11-12"}
-    evidence = {"E1": "OpenAI released an AI model update for agent developers.",
-                "E2": "Developers should consult official documentation before relying on performance."}
-    good = deepcopy(DRAFT)
-    with patch.object(pub, "text_ai", side_effect=[
-            pub.ModelJSONError("Model did not return JSON"), good,
-            {"accept": True, "issues": []}]) as model:
-        assert pub.editorial_draft("a", "secret", candidate, evidence) == good
-        assert model.call_count == 3
-        assert json.loads(model.call_args_list[1].args[3])["originalDraft"] is None
-    with patch.object(pub, "text_ai", side_effect=[
-            pub.ModelJSONError("Model did not return JSON"),
-            pub.ModelJSONError("Truncated model completion")]) as model:
-        try:
-            pub.editorial_draft("a", "secret", candidate, evidence)
-        except pub.ModelJSONError:
-            pass
-        else:
-            raise AssertionError("Malformed retry must not pass")
-        assert model.call_count == 2
-    with patch.object(pub, "text_ai", side_effect=[good, {"accept": True}]) as model:
-        try:
-            pub.editorial_draft("a", "secret", candidate, evidence)
-        except ValueError as e:
-            assert str(e) == "Fact-check review rejected the draft"
-        else:
-            raise AssertionError("Incomplete review accepted")
-        assert model.call_count == 2
-    for changes in ({"evidenceIds": ["E1", "E1"]},
-                    {"summary": good["summary"] + "性能は999%向上した。"}):
-        invalid = dict(good, **changes)
-        try:
-            pub.validate_draft(invalid, evidence)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Evidence gate weakened")
     with patch.object(pub, "api_request", return_value={
             "choices": [{"finish_reason": "length", "message": {"content": '{"ok":true}'}}]}):
         try:
@@ -138,11 +121,11 @@ def test_model_json_recovery():
             pass
         else:
             raise AssertionError("Truncated completion accepted")
-    print("JSON_RECOVERY_TEST_OK: strict parsing, one retry, fail-closed review and evidence")
+    print("JSON_STRICT_TEST_OK: strict parsing, truncation rejected")
 
 
 def main():
-    test_editorial_repair()
+    test_fact_first()
     test_model_json_recovery()
     original = Path(__file__).resolve().parents[1] / "src" / "data"
     with TemporaryDirectory() as td:
@@ -169,6 +152,14 @@ def main():
             with patch.dict("os.environ", {"CF_ACCOUNT_ID": "0" * 32,
                                            "CF_WORKERS_AI_TOKEN": "fake-for-offline-test-only",
                                            "CF_WORKERS_FREE_CONFIRMED": "true"}):
+                # Failed editorial processing must not change existing archives or request images.
+                before = (data / "articles.json").read_bytes()
+                with patch.object(pub, "editorial_draft", side_effect=ValueError("Invalid fact selection")), \
+                     patch.object(pub, "render_image") as image:
+                    assert pub.generate_today(NOW) is False
+                    assert image.call_count == 0
+                assert (data / "articles.json").read_bytes() == before
+                assert not (archives / "2026-11-13.json").exists()
                 assert pub.generate_today(NOW) is True
                 result = json.loads((data / "articles.json").read_text("utf-8"))
                 assert result["issueDate"] == "2026-11-13"

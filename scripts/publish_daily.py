@@ -430,6 +430,8 @@ def select_source_facts(account, token, evidence):
         "its technical substance and any limitations. Prefer 4 to 6 distinct, complementary "
         "sentences when genuinely available, covering the announcement, mechanism, scope and "
         "conditions. Use fewer if only fewer are relevant; never pad with unrelated evidence. "
+        "Six is the hard maximum, not a minimum. If more than six are relevant, rank them and "
+        "choose only the six most useful. Check array length before responding. "
         "Exclude navigation, boilerplate, speculation and unrelated sentences. "
         "If insufficient evidence, return an empty list. "
         "Do not paraphrase, translate, invent facts, or produce article text. Return only JSON. "
@@ -441,9 +443,32 @@ def select_source_facts(account, token, evidence):
     )
     reason = selection_failure_reason(selection, evidence)
     if reason is not None:
-        print("SELECTION_DIAGNOSTIC: reason=" + reason)
+        if reason == "invalid_count":
+            count = len(selection["evidenceIds"])
+            direction = "too_few" if count < 2 else "too_many"
+            print(f"SELECTION_DIAGNOSTIC: reason=invalid_count direction={direction} "
+                  f"selected_count={count} available_count={len(evidence)} min_count=2 max_count=6")
+        else:
+            print("SELECTION_DIAGNOSTIC: reason=" + reason)
         raise ValueError("Invalid fact selection")
     return {i: evidence[i] for i in selection["evidenceIds"]}
+
+
+REVIEW_ISSUE_CODES = (
+    "unsupported_claim", "contradiction", "missing_qualification", "uncertain", "review_failed",
+)
+
+
+def log_review_rejection(review):
+    """A model-reported category is diagnostic, not an independently verified cause."""
+    issues = review.get("issues")
+    if (review.get("accept") is False and isinstance(issues, list) and issues
+            and len(issues) <= len(REVIEW_ISSUE_CODES)
+            and all(isinstance(i, str) and i in REVIEW_ISSUE_CODES for i in issues)):
+        labels = ",".join(code for code in REVIEW_ISSUE_CODES if code in issues)
+        print("REVIEW_DIAGNOSTIC: reason=model_rejected categories=" + labels)
+    else:
+        print("REVIEW_DIAGNOSTIC: reason=invalid_verdict categories=unavailable")
 
 
 def editorial_draft(account, token, candidate, evidence):
@@ -467,6 +492,9 @@ def editorial_draft(account, token, candidate, evidence):
         "資料に条件や制約が記載されていない場合は、確認できる適用範囲と、"
         "選択済み資料では確認できない事項を区別して説明する。"
         "未記載を非対応・利用不可と断定しない。新しい事実を追加しない。"
+        "各文の主語・対象・条件・因果関係まで根拠の記述と一致させる。"
+        "whyItMattersも根拠から直接説明できる意義に限り、将来の成果や性能を推測しない。"
+        "根拠が限定的な場合は事実を細分化して説明し、一般論で不足を埋めない。"
     )
     user = context + "\n出力フィールド（指定は本文に含めない）:\n" + json.dumps({
         "title": "事実に忠実な日本語見出し、目安25〜50文字",
@@ -511,10 +539,15 @@ def editorial_draft(account, token, candidate, evidence):
         '\nReturn {"accept":true,"issues":[]} ONLY if every material claim and every number can be traced '
         'directly to citedEvidence and is not contradicted by fullSourceContext. '
         'If any claim is unsupported, contradicted, missing a qualification, or uncertain, '
-        'return {"accept":false,"issues":["review_failed"]}. '
-        'Use exactly these two verdict forms; no extra fields or prose. Do not infer missing context.',
+        'return accept=false and a nonempty issues array using only these fixed codes: '
+        + ", ".join(REVIEW_ISSUE_CODES) + '. '
+        'Use unsupported_claim for a claim absent from cited evidence, contradiction for a conflict '
+        'with full source context, missing_qualification for omitted conditions, uncertain when '
+        'support cannot be determined, or review_failed if none is specific enough. '
+        'Return at most one code per category. No extra fields or prose. Do not infer missing context.',
     )
     if review.get("accept") is not True or review.get("issues") != []:
+        log_review_rejection(review)
         raise ValueError("Fact-check review rejected the draft")
     print("FACT_REVIEW_OK")
     return draft

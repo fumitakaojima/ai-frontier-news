@@ -66,6 +66,7 @@ def test_fact_first():
         assert "Prefer 4 to 6" in selection_system
         assert "Use fewer if only fewer are relevant" in selection_system
         assert "never pad with unrelated evidence" in selection_system
+        assert "Six is the hard maximum" in selection_system
         assert '{"evidenceIds":["E1","E2"]}' not in selection_user
         draft_system = model.call_args_list[1].args[2]
         assert "各65文字以上が必須" in draft_system
@@ -77,7 +78,9 @@ def test_fact_first():
         assert evidence["E3"] not in generated and candidate["date"] not in generated
         reviewed = model.call_args_list[2].args[3]
         assert evidence["E3"] in reviewed and "citedEvidence" in reviewed
-        assert '{"accept":false,"issues":["review_failed"]}' in reviewed
+        assert "return accept=false and a nonempty issues array" in reviewed
+        assert all(code in reviewed for code in pub.REVIEW_ISSUE_CODES)
+        assert "主語・対象・条件・因果関係" in draft_system
         assert "uncertain" in reviewed
         assert "do not output analysis" in model.call_args_list[2].args[2]
         assert "換算や推計" in draft_system
@@ -258,6 +261,16 @@ def test_selection_and_numeric_diagnostics():
         assert "SELECTION_DIAGNOSTIC: reason=" + reason in output.getvalue()
         assert secret not in output.getvalue()
     assert pub.selection_failure_reason({"evidenceIds": ["E1", "E2"]}, evidence) is None
+    for ids, direction in (([], "too_few"), (["E1"], "too_few"), (["E1"] * 7, "too_many")):
+        output = StringIO()
+        with redirect_stdout(output), patch.object(pub, "text_ai", return_value={"evidenceIds": ids}):
+            try:
+                pub.select_source_facts("a", secret, evidence)
+            except ValueError as err:
+                assert str(err) == "Invalid fact selection"
+            else:
+                raise AssertionError("Invalid count accepted")
+        assert f"direction={direction} selected_count={len(ids)} available_count=3" in output.getvalue()
 
     output = StringIO()
     draft = deepcopy(DRAFT)
@@ -274,7 +287,43 @@ def test_selection_and_numeric_diagnostics():
     print("SELECTION_NUMERIC_TEST_OK: controlled rejection labels and numeric count only")
 
 
+def test_review_rejection_diagnostics():
+    secret = "PRIVATE_REVIEW_OUTPUT_DO_NOT_LOG"
+    evidence = {"E1": "First official sentence.", "E2": "Second official sentence."}
+    candidate = {"source": "OpenAI"}
+    raw = deepcopy(DRAFT)
+    raw["technicalExplanation"], raw["technicalScope"] = raw.pop("technical")
+    selection = {"evidenceIds": ["E1", "E2"]}
+    cases = [
+        ({"accept": False, "issues": ["unsupported_claim"]}, "reason=model_rejected categories=unsupported_claim"),
+        ({"accept": False, "issues": ["uncertain", "contradiction", "missing_qualification"]},
+         "reason=model_rejected categories=contradiction,missing_qualification,uncertain"),
+        ({"accept": False, "issues": ["review_failed"]}, "reason=model_rejected categories=review_failed"),
+        ({"accept": False, "issues": ["unsupported_claim", secret]}, "reason=invalid_verdict categories=unavailable"),
+        ({"accept": False, "issues": []}, "reason=invalid_verdict categories=unavailable"),
+        ({"accept": True, "issues": ["uncertain"]}, "reason=invalid_verdict categories=unavailable"),
+        ({"accept": "true", "issues": []}, "reason=invalid_verdict categories=unavailable"),
+        ({"accept": False, "issues": [{"private": secret}]}, "reason=invalid_verdict categories=unavailable"),
+        ({"accept": True}, "reason=invalid_verdict categories=unavailable"),
+    ]
+    for verdict, expected in cases:
+        output = StringIO()
+        with redirect_stdout(output), patch.object(pub, "text_ai", side_effect=[selection, raw, verdict]) as model:
+            try:
+                pub.editorial_draft("a", secret, candidate, evidence)
+            except ValueError as err:
+                assert str(err) == "Fact-check review rejected the draft"
+            else:
+                raise AssertionError("Rejected verdict was accepted")
+            assert model.call_count == 3
+        logged = output.getvalue()
+        assert "REVIEW_DIAGNOSTIC: " + expected in logged
+        assert secret not in logged and "FACT_REVIEW_OK" not in logged
+    print("REVIEW_REJECTION_TEST_OK: bounded reason codes, malformed rejection, no raw output")
+
+
 def main():
+    test_review_rejection_diagnostics()
     test_selection_and_numeric_diagnostics()
     test_safe_editorial_diagnostics()
     test_fact_first()

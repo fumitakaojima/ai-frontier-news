@@ -322,7 +322,138 @@ def test_review_rejection_diagnostics():
     print("REVIEW_REJECTION_TEST_OK: bounded reason codes, malformed rejection, no raw output")
 
 
+def test_numeric_prompt_and_cited_only_validation():
+    secret = "PRIVATE_NUMERIC_FIXTURE_DO_NOT_LOG"
+    candidate = {"source": "OpenAI"}
+    evidence = {"E1": "Official model 4.7 is described with 12.5% measured change.",
+                "E2": "The documentation explains the supported usage conditions.",
+                "E3": "A separate selected limitation is 888888 requests.",
+                "E4": "An unselected detail states 999999 requests."}
+    selection = {"evidenceIds": ["E1", "E2", "E3"]}
+    raw = deepcopy(DRAFT)
+    raw["technicalExplanation"], raw["technicalScope"] = raw.pop("technical")
+    # The mock tests literal token support, not semantic correctness.
+    supported = dict(raw, summary=raw["summary"] + "4.7と12.5%は原文の表記です。")
+    accepted = {"accept": True, "issues": []}
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "text_ai", side_effect=[
+        selection, supported, accepted
+    ]) as model:
+        assert pub.editorial_draft("a", secret, candidate, evidence)["summary"] == supported["summary"]
+        assert model.call_count == 3
+        prompt = model.call_args_list[1].args[3]
+        context = json.JSONDecoder().raw_decode(prompt)[0]
+        assert context["sourceFacts"] == {k: evidence[k] for k in selection["evidenceIds"]}
+        assert context["allowedNumericTokensByEvidenceId"] == {
+            "E1": ["12.5%", "4.7"], "E2": [], "E3": ["888888"]}
+        assert evidence["E4"] not in prompt and "999999" not in prompt
+        assert "allowedNumericTokensByEvidenceId" in model.call_args_list[1].args[2]
+    assert "12.5%" not in output.getvalue() and secret not in output.getvalue()
+    # A selected-but-uncited token and a completely unselected token both fail.
+    for value in ("888888", "999999", "777777", "12.50%"):
+        output = StringIO()
+        with redirect_stdout(output), patch.object(pub, "text_ai", side_effect=[
+            selection, dict(raw, summary=raw["summary"] + value + secret)
+        ]) as model:
+            try:
+                pub.editorial_draft("a", secret, candidate, evidence)
+            except ValueError as err:
+                assert str(err) == "Unsupported number or performance claim in draft"
+            else:
+                raise AssertionError("Uncited or invented number accepted")
+            assert model.call_count == 2
+        assert "NUMERIC_DIAGNOSTIC: unsupported_distinct_count=1" in output.getvalue()
+        assert value not in output.getvalue() and secret not in output.getvalue()
+    no_numbers = {"E1": "First official sentence.", "E2": "Second official sentence."}
+    with patch.object(pub, "text_ai", side_effect=[
+        {"evidenceIds": ["E1", "E2"]}, raw, accepted
+    ]) as model:
+        assert pub.editorial_draft("a", secret, candidate, no_numbers) == DRAFT
+        assert model.call_count == 3
+        context = json.JSONDecoder().raw_decode(model.call_args_list[1].args[3])[0]
+        assert context["allowedNumericTokensByEvidenceId"] == {"E1": [], "E2": []}
+    with patch.object(pub, "text_ai", side_effect=[
+        {"evidenceIds": ["E1", "E2"]}, dict(raw, summary=raw["summary"] + "777777")
+    ]) as model:
+        try:
+            pub.editorial_draft("a", secret, candidate, no_numbers)
+        except ValueError as err:
+            assert str(err) == "Unsupported number or performance claim in draft"
+        else:
+            raise AssertionError("Number accepted with empty allowlist")
+        assert model.call_count == 2
+    assert pub.numeric_tokens("4.7 12.5% 4.7 12.50%") == {"4.7", "12.5%", "12.50%"}
+    print("NUMERIC_ALLOWLIST_TEST_OK: per-ID tokens, empty lists, cited-only validation, unchanged call ceiling")
+
+
+def test_evidence_extraction_diagnostics():
+    secret = "PRIVATE_SOURCE_FIXTURE_DO_NOT_LOG"
+    candidate = {"title": "Official model update title", "summary": "The official summary has no terminal punctuation " + secret,
+                 "url": "https://openai.com/" + secret, "hosts": ("openai.com",)}
+    # Reproduce the existing title/summary/page boundary concatenation and 340-char clipping.
+    long_sentence = "x" * 350 + " 987654."
+    page = ("<main><p>Official model update title. " + long_sentence
+            + "</p><p>Another complete official source sentence.</p></main>").encode()
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "fetch", return_value=page):
+        result = pub.evidence_lines(candidate)
+    assert result["E1"] == candidate["title"] + " " + candidate["summary"] + " Official model update title."
+    assert result["E2"] == "x" * 340
+    assert "987654" not in " ".join(result.values())
+    assert result["E3"] == "Another complete official source sentence."
+    logged = output.getvalue()
+    assert "page_status=adopted page_reason=adoption_condition_met" in logged
+    assert "clipped_count=1 retained_count=3" in logged
+    assert secret not in logged and "987654" not in logged and "https://" not in logged
+    # A short, unrelated page is excluded without changing the RSS fallback.
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "fetch", return_value=b"<p>Unrelated.</p>"):
+        result = pub.evidence_lines(candidate)
+    assert result == {"E1": candidate["title"] + " " + candidate["summary"]}
+    assert "page_status=excluded page_reason=adoption_condition_not_met" in output.getvalue()
+    for error, reason in ((ValueError(secret), "ValueError"),
+                          (ValueError("Source exceeds bounded fetch size"), "Source_exceeds_bounded_fetch_size"),
+                          (TimeoutError(secret), "TimeoutError")):
+        output = StringIO()
+        with redirect_stdout(output), patch.object(pub, "fetch", side_effect=error):
+            result = pub.evidence_lines(candidate)
+        assert result == {"E1": candidate["title"] + " " + candidate["summary"]}
+        logged = output.getvalue()
+        assert "page_status=fetch_failed page_reason=" + reason in logged
+        assert "retained_count=1" in logged and secret not in logged
+        with patch.object(pub, "text_ai") as model:
+            try:
+                pub.editorial_draft("a", secret, {"source": "OpenAI"}, result)
+            except ValueError as err:
+                assert str(err) == "Insufficient first-party evidence"
+            else:
+                raise AssertionError("Insufficient evidence accepted")
+            assert model.call_count == 0
+    # Enough distinct RSS sentences still work when the page cannot be fetched.
+    rich = dict(candidate, summary="The official summary describes the model. A second sentence describes the documented limits.")
+    with redirect_stdout(StringIO()), patch.object(pub, "fetch", side_effect=ValueError(secret)):
+        assert len(pub.evidence_lines(rich)) == 2
+    # Cap and duplicate/short counters reflect inspected segments only.
+    rich = dict(candidate, title="Official model update title.", summary="A complete official source sentence. A complete official source sentence. Short.")
+    page = ("<main>" + " ".join("Distinct official source sentence number " + str(i) + "." for i in range(30)) + "</main>").encode()
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "fetch", return_value=page):
+        result = pub.evidence_lines(rich)
+    assert len(result) == 26
+    assert "duplicate_count=1" in output.getvalue() and "short_count=1" in output.getvalue()
+    assert "uninspected_count=7" in output.getvalue()
+    # The page-size cap is distinct from individual sentence clipping.
+    output = StringIO()
+    with redirect_stdout(output), patch.object(pub, "fetch", return_value=b"<p>" + b"x" * 13000 + b"</p>"):
+        result = pub.evidence_lines(candidate)
+    assert len(result) == 1 and len(result["E1"]) == 340
+    assert "page_clipped=1" in output.getvalue() and "clipped_count=1" in output.getvalue()
+    print("EVIDENCE_DIAGNOSTIC_TEST_OK: fallback, boundary, caps, safe reason/counts, no AI on insufficient evidence")
+
+
 def main():
+    test_numeric_prompt_and_cited_only_validation()
+    test_evidence_extraction_diagnostics()
     test_review_rejection_diagnostics()
     test_selection_and_numeric_diagnostics()
     test_safe_editorial_diagnostics()

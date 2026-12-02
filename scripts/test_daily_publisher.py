@@ -441,7 +441,8 @@ def test_evidence_extraction_diagnostics():
         result = pub.evidence_lines(rich)
     assert len(result) == 26
     assert "duplicate_count=1" in output.getvalue() and "short_count=1" in output.getvalue()
-    assert "uninspected_count=7" in output.getvalue()
+    assert "split_count=34 inspected_count=28" in output.getvalue()
+    assert "uninspected_count=6" in output.getvalue()
     # The page-size cap is distinct from individual sentence clipping.
     output = StringIO()
     with redirect_stdout(output), patch.object(pub, "fetch", return_value=b"<p>" + b"x" * 13000 + b"</p>"):
@@ -486,6 +487,26 @@ def main():
                                            "CF_WORKERS_FREE_CONFIRMED": "true"}):
                 # Failed editorial processing must not change existing archives or request images.
                 before = (data / "articles.json").read_bytes()
+                # RSS has one retained segment when the title and summary join.
+                # A failed page fetch must not reach the editor, API or image stage.
+                def feed_only(url, hosts, *args, **kwargs):
+                    if url.endswith("rss.xml"):
+                        return FEED
+                    raise ValueError("PRIVATE_SOURCE_FIXTURE_DO_NOT_LOG")
+                with patch.object(pub, "fetch", side_effect=feed_only), \
+                     patch.object(pub, "editorial_draft") as editor, \
+                     patch.object(pub, "text_ai") as model, \
+                     patch.object(pub, "api_request") as api, \
+                     patch.object(pub, "render_image") as image:
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        assert pub.generate_today(NOW) is False
+                    assert editor.call_count == model.call_count == api.call_count == image.call_count == 0
+                    assert "retained_count=1" in output.getvalue()
+                    assert "stage=source_evidence reason=Insufficient_first-party_evidence" in output.getvalue()
+                    assert "PRIVATE_SOURCE_FIXTURE_DO_NOT_LOG" not in output.getvalue()
+                assert (data / "articles.json").read_bytes() == before
+                assert not (archives / "2026-11-13.json").exists()
                 with patch.object(pub, "editorial_draft", side_effect=ValueError("Invalid fact selection")), \
                      patch.object(pub, "render_image") as image:
                     assert pub.generate_today(NOW) is False
